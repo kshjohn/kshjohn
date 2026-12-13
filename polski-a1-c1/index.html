@@ -26426,6 +26426,7 @@ $("#view").addEventListener("click",e=>{
 });
 
 function render(){
+  if(wk&&wk.playing&&route!=="vocab")wkPause();     /* 다른 탭으로 가면 걷기 음성을 멈춘다 */
   const v=$("#view");
   if(route==="home")v.innerHTML=viewHome(),bindHome();
   else if(route==="vocab")viewVocab(v);
@@ -26646,6 +26647,7 @@ function bindHome(){
 let vState={deck:null,mode:"card",i:0,flipped:false,list:[],query:""};
 
 function viewVocab(v){
+  if(wk){ viewWalk(v); return; }
   if(fw){ viewFw(v); return; }
   if(wt){ viewWordTest(v); return; }
   if(!vState.deck){ v.innerHTML=vocabDeckList(); bindDeckList(v); return; }
@@ -27219,6 +27221,277 @@ function fwSection(){
       return `<button class="qtype" data-fw="${k}" style="padding:14px 16px"><b>${F.t}</b><small>${F.modes.map(m=>m[1]).join(" · ")}${s&&s[1]?`<br><span class="mono">정확도 ${Math.round(s[0]/s[1]*100)}% · ${s[1]}문항</span>`:""}</small></button>`;}).join("")}</div></div>`;
 }
 
+/* =======================================================================
+   걷기 모드 — 화면을 보지 않고 듣기만으로 단어를 훑는다.
+   한 단어 = 폴란드어(두 번) → 한국어 뜻 → 폴란드어 → (예문 폴란드어 → 한국어). 휴대폰 내장 음성을 쓴다.
+   걷는 동안 끊기지 않게: 화면 꺼짐 방지(Wake Lock), 주머니 속 오작동을 막는 터치 잠금,
+   이어폰 버튼(재생·일시정지·다음·이전)을 위한 Media Session. 브라우저 음성은 화면이 잠기면 멈추는 기기가 많다.
+   ======================================================================= */
+const WK_DEF={scope:"level",decks:[],order:"shuffle",pl2:true,ko:true,plAgain:true,ex:true,shadow:false,
+  rate:0.85,gap:"mid",minutes:60,plVoice:"",koVoice:""};
+const WK_GAP={short:450,mid:900,long:1600};
+let wk=null;
+const wkCfg=()=>{ S.walk=Object.assign({},WK_DEF,S.walk||{}); return S.walk; };
+function wkPool(c){
+  let L=wordsAt();
+  if(c.scope==="decks")L=c.decks.length?L.filter(w=>c.decks.includes(w.deck)):[];
+  else if(c.scope==="review")L=L.filter(w=>S.seen[w.p]&&!S.known[w.p]);
+  else if(c.scope==="new")L=L.filter(w=>!S.seen[w.p]);
+  else if(c.scope==="notknown")L=L.filter(w=>!S.known[w.p]);
+  return c.order==="shuffle"?shuffle(L):L.slice();
+}
+/* 한 단어에 걸리는 대략의 시간(초) — 몇 단어나 들을 수 있는지 미리 알려 주려고 */
+function wkSecs(c){
+  const pl=1.25*0.85/c.rate, g=WK_GAP[c.gap]/1000;
+  return (c.pl2?2:1)*pl+(c.ko?1.6:0)+(c.plAgain?pl:0)+(c.ex?(4*0.85/c.rate+(c.ko?2.4:0)):0)+(c.shadow?3:0)+g*((c.pl2?2:1)+(c.ko?1:0)+(c.plAgain?1:0)+(c.ex?2:0)+1);
+}
+const wkVoices=lang=>(window.speechSynthesis?speechSynthesis.getVoices():[]).filter(v=>(v.lang||"").toLowerCase().startsWith(lang));
+function wkPickVoice(lang,name){
+  const vs=wkVoices(lang);
+  return vs.find(v=>v.name===name)||vs.find(v=>/natural|neural|premium|enhanced|zosia|yuna|google/i.test(v.name))||vs[0]||null;
+}
+/* 읽을 글: 'dziś / dzisiaj' → 둘 다, 괄호·말줄임표는 빼고 */
+const wkPlText=w=>String(w.p).replace(/…|\.\.\./g," ").replace(/\([^)]*\)/g," ").split(/\s*\/\s*/).join(", ").replace(/\s+/g," ").trim();
+const wkKoText=w=>String(w.k).split(";")[0].replace(/\([^)]*\)/g," ").replace(/[~∼]/g,"").replace(/\s+/g," ").trim();
+function wkEx(w){
+  const L=(typeof sentFor==="function"?sentFor(w.p,4):[]).filter(s=>s.pl.length<=70);
+  if(!L.length)return null;
+  L.sort((a,b)=>a.pl.length-b.pl.length); return L[0];
+}
+function wkSay(text,lang,voiceName,rate){
+  return new Promise(res=>{
+    if(!window.speechSynthesis||!text){ res(); return; }
+    const u=new SpeechSynthesisUtterance(text);
+    u.lang=lang; u.rate=rate;
+    const v=wkPickVoice(lang.slice(0,2),voiceName); if(v)u.voice=v;
+    let done=false; const fin=()=>{ if(done)return; done=true; clearTimeout(t); res(); };
+    u.onend=fin; u.onerror=fin;
+    const t=setTimeout(fin,2500+text.length*150/rate);   /* 끝 신호가 오지 않는 기기에서도 멈추지 않게 */
+    speechSynthesis.speak(u);
+  });
+}
+const wkSleep=(ms,my)=>new Promise(r=>{ const t0=Date.now(); const tick=()=>{ if(!wk||my!==wk.token||Date.now()-t0>=ms)return r(); setTimeout(tick,100); }; tick(); });
+/* 이어폰 버튼을 받으려면 재생 중인 미디어가 있어야 해서, 1초짜리 무음을 반복 재생해 둔다 */
+let _wkSilent=null;
+function wkSilentUrl(){
+  if(_wkSilent)return _wkSilent;
+  const sr=8000, n=sr, buf=new ArrayBuffer(44+n*2), d=new DataView(buf);
+  const w=(o,s)=>{ for(let i=0;i<s.length;i++)d.setUint8(o+i,s.charCodeAt(i)); };
+  w(0,"RIFF"); d.setUint32(4,36+n*2,true); w(8,"WAVE"); w(12,"fmt "); d.setUint32(16,16,true); d.setUint16(20,1,true); d.setUint16(22,1,true);
+  d.setUint32(24,sr,true); d.setUint32(28,sr*2,true); d.setUint16(32,2,true); d.setUint16(34,16,true); w(36,"data"); d.setUint32(40,n*2,true);
+  _wkSilent=URL.createObjectURL(new Blob([buf],{type:"audio/wav"})); return _wkSilent;
+}
+async function wkKeep(on){
+  try{
+    if(on){
+      if(!wk.audio){ wk.audio=new Audio(wkSilentUrl()); wk.audio.loop=true; }
+      wk.audio.play().catch(()=>{});
+      if("mediaSession" in navigator){
+        navigator.mediaSession.metadata=new MediaMetadata({title:"걷기 모드 — Polski A1–C1",artist:wk.cur?wk.cur.p:"",album:"단어 듣기"});
+        navigator.mediaSession.setActionHandler("play",()=>wkResume());
+        navigator.mediaSession.setActionHandler("pause",()=>wkPause());
+        navigator.mediaSession.setActionHandler("nexttrack",()=>wkSkip(1));
+        navigator.mediaSession.setActionHandler("previoustrack",()=>wkSkip(-1));
+      }
+      if("wakeLock" in navigator&&!wk.lock){ wk.lock=await navigator.wakeLock.request("screen"); wk.lock.addEventListener("release",()=>{ if(wk)wk.lock=null; wkPaint(); }); }
+    }else{
+      if(wk.audio)wk.audio.pause();
+      if(wk.lock){ wk.lock.release().catch(()=>{}); wk.lock=null; }
+    }
+  }catch(e){}
+  wkPaint();
+}
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible"&&wk&&wk.playing&&!wk.lock)wkKeep(true); });
+function wkStart(){
+  const c=wkCfg(), list=wkPool(c);
+  if(!list.length)return notify("들을 단어가 없습니다","고른 범위에 단어가 없습니다. 범위를 바꿔 보세요.");
+  wk=Object.assign(wk||{},{cfg:c,list,i:0,done:0,round:1,playing:true,token:0,started:true,
+    t0:Date.now(),endsAt:c.minutes?Date.now()+c.minutes*60000:Infinity,cur:null,step:""});
+  render(); wkKeep(true); wkRun();
+  if(wk.tick)clearInterval(wk.tick);
+  wk.tick=setInterval(()=>{ if(!wk)return; if(wk.playing&&Date.now()>=wk.endsAt){ wkStop(); notify("걷기 끝","설정한 시간이 다 됐습니다. 수고하셨어요!"); } wkPaintTime(); },1000);
+}
+async function wkRun(){
+  const my=++wk.token;
+  while(wk&&wk.playing&&my===wk.token){
+    if(wk.i>=wk.list.length){ wk.list=wkPool(wk.cfg); wk.i=0; wk.round++; if(!wk.list.length)break; }
+    const w=wk.list[wk.i]; wk.cur=w; wkPaint();
+    if("mediaSession" in navigator)try{ navigator.mediaSession.metadata=new MediaMetadata({title:w.p,artist:w.k,album:"걷기 모드 — Polski A1–C1"}); }catch(e){}
+    await wkWord(w,my);
+    if(!wk||my!==wk.token)return;
+    wk.done++; wk.i++;
+  }
+}
+async function wkWord(w,my){
+  const c=wk.cfg, gap=WK_GAP[c.gap], ok=()=>wk&&wk.playing&&my===wk.token;
+  const pl=wkPlText(w), ko=wkKoText(w), steps=[["pl",pl]];
+  if(c.pl2)steps.push(["pl",pl]);
+  if(c.ko)steps.push(["ko",ko]);
+  if(c.plAgain)steps.push(["pl",pl]);
+  if(c.shadow)steps.push(["pause",3000]);
+  const ex=c.ex?wkEx(w):null;
+  wk.ex=ex; wkPaint();
+  if(ex){ steps.push(["pl",ex.pl]); if(c.ko)steps.push(["ko",ex.ko]); }
+  for(const [k,v] of steps){
+    if(!ok())return;
+    wk.step=k; wkPaintStep();
+    if(k==="pause")await wkSleep(v,my);
+    else{ await wkSay(v,k==="pl"?"pl-PL":"ko-KR",k==="pl"?c.plVoice:c.koVoice,k==="pl"?c.rate:1); await wkSleep(gap,my); }
+  }
+  await wkSleep(gap,my);
+}
+function wkPause(){ if(!wk)return; wk.playing=false; wk.token++; if(window.speechSynthesis)speechSynthesis.cancel(); wkKeep(false); wkPaint(); }
+function wkResume(){ if(!wk||wk.playing)return; wk.playing=true; wkKeep(true); wkRun(); }
+function wkSkip(d){ if(!wk)return; wk.token++; if(window.speechSynthesis)speechSynthesis.cancel();
+  wk.i=Math.max(0,Math.min(wk.list.length-1,wk.i+d)); if(wk.playing)wkRun(); else{ wk.cur=wk.list[wk.i]; wk.ex=null; wkPaint(); } }
+function wkStop(){ if(!wk)return; wk.playing=false; wk.token++; if(window.speechSynthesis)speechSynthesis.cancel(); wkKeep(false);
+  if(wk.tick)clearInterval(wk.tick); wk.started=false; wk.summary={done:wk.done,min:Math.round((Date.now()-wk.t0)/60000)}; render(); }
+function wkMark(known){ if(!wk||!wk.cur)return; S.seen[wk.cur.p]=1; S.known[wk.cur.p]=known; save();
+  const el=$("#wkMarked"); if(el){ el.textContent=known?"✓ 알아요로 표시":"★ 복습 세트에 넣음"; el.style.color=known?"var(--good)":"var(--amber)"; } }
+/* 화면 일부만 고친다 — 다시 그리면 터치 잠금이나 스크롤이 흔들린다 */
+function wkPaint(){
+  if(!wk||!wk.started)return;
+  const w=wk.cur, set=(id,h)=>{ const el=document.getElementById(id); if(el)el.innerHTML=h; };
+  set("wkPl",w?esc(w.p):"…"); set("wkKo",w&&!wk.hideKo?esc(w.k):(w?"<span style='color:var(--ink-3)'>뜻 숨김</span>":""));
+  set("wkEx",wk.ex&&!wk.hideKo?`<span class="pl">${esc(wk.ex.pl)}</span><div style="font-size:13px;color:var(--ink-3)">${esc(wk.ex.ko)}</div>`:(wk.ex?`<span class="pl">${esc(wk.ex.pl)}</span>`:""));
+  set("wkCount",`${wk.done}단어 들음 · ${wk.i+1} / ${wk.list.length}${wk.round>1?` · ${wk.round}바퀴째`:""}`);
+  set("wkPlay",wk.playing?"⏸ 일시정지":"▶ 계속");
+  set("wkLock",wk.lock?"화면 꺼짐 방지 켜짐":("wakeLock" in navigator?"화면 꺼짐 방지 꺼짐":"이 브라우저는 화면 꺼짐 방지를 지원하지 않습니다"));
+  const mk=$("#wkMarked"); if(mk){ mk.textContent=""; }
+  wkPaintStep(); wkPaintTime();
+}
+function wkPaintStep(){ const el=document.getElementById("wkStep"); if(!el||!wk)return;
+  el.textContent=!wk.playing?"일시정지":{pl:"🇵🇱 폴란드어",ko:"🇰🇷 한국어",pause:"🗣 따라 말해 보세요"}[wk.step]||""; }
+function wkPaintTime(){ const el=document.getElementById("wkTime"); if(!el||!wk)return;
+  const el2=Math.floor((Date.now()-wk.t0)/1000), left=wk.endsAt===Infinity?null:Math.max(0,Math.floor((wk.endsAt-Date.now())/1000));
+  el.textContent=`${mmss(el2)} 지남${left!=null?` · ${mmss(left)} 남음`:""}`; }
+/* 주머니 속에서 눌리지 않게 — 길게 눌러야 풀린다 */
+function wkTouchLock(){
+  const bg=document.createElement("div");
+  bg.style.cssText="position:fixed;inset:0;z-index:300;background:rgba(10,10,12,.92);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;touch-action:none;user-select:none";
+  bg.innerHTML=`<div style="font-size:42px">🔒</div><div style="font-size:18px;font-weight:700">터치 잠금</div>
+    <div style="font-size:14px;opacity:.8;line-height:1.6">주머니에 넣어도 눌리지 않습니다.<br>풀려면 화면을 <b>2초 동안 길게</b> 누르세요.</div>
+    <div id="wkLockBar" style="width:200px;height:6px;border-radius:9px;background:rgba(255,255,255,.2);overflow:hidden"><i style="display:block;height:100%;width:0;background:#fff"></i></div>`;
+  let t=null, t0=0, raf=null;
+  const bar=bg.querySelector("#wkLockBar i");
+  const stop=()=>{ clearTimeout(t); cancelAnimationFrame(raf); bar.style.width="0"; };
+  const anim=()=>{ bar.style.width=Math.min(100,(Date.now()-t0)/20)+"%"; raf=requestAnimationFrame(anim); };
+  bg.addEventListener("pointerdown",e=>{ e.preventDefault(); t0=Date.now(); anim(); t=setTimeout(()=>{ stop(); bg.remove(); },2000); });
+  ["pointerup","pointercancel","pointerleave"].forEach(ev=>bg.addEventListener(ev,stop));
+  bg.addEventListener("contextmenu",e=>e.preventDefault());
+  document.body.appendChild(bg);
+}
+function viewWalk(v){
+  const c=wkCfg();
+  if(wk&&wk.started){
+    v.innerHTML=`<div class="inline" style="margin:22px 0 12px"><button class="icon-btn" id="wkBack">← 단어장</button><b style="font-size:15px">🎧 걷기 모드</b>
+        <span class="mono" id="wkTime" style="margin-left:auto;font-size:13px;color:var(--ink-3)"></span></div>
+      <div class="flash" style="cursor:default;min-height:260px">
+        <span class="tag chip" id="wkStep"></span>
+        <div class="word pl" id="wkPl" style="font-size:clamp(30px,7vw,48px)"></div>
+        <div class="ko" id="wkKo"></div>
+        <div class="note" id="wkEx" style="max-width:52ch"></div>
+        <div class="hint" id="wkCount"></div>
+      </div>
+      <div class="rowbtns">
+        <button class="btn ghost big" id="wkPrev">⏮ 이전</button>
+        <button class="btn big" id="wkPlay"></button>
+        <button class="btn ghost big" id="wkNext">다음 ⏭</button>
+      </div>
+      <div class="rowbtns" style="margin-top:10px">
+        <button class="btn know" id="wkKnow">알아요</button>
+        <button class="btn dunno" id="wkDunno">헷갈려요 (복습에 넣기)</button>
+      </div>
+      <div style="text-align:center;font-size:13px;margin-top:6px;min-height:1.2em" id="wkMarked"></div>
+      <div class="rowbtns" style="margin-top:6px">
+        <button class="btn red big" id="wkTouch">🔒 터치 잠금 (주머니 모드)</button>
+        <button class="btn ghost" id="wkHide">${wk.hideKo?"뜻 보이기":"뜻 숨기기"}</button>
+        <button class="btn ghost" id="wkEnd">끝내기</button>
+      </div>
+      <p class="lede" style="margin-top:14px;font-size:13px"><span id="wkLock"></span> · 이어폰의 재생·다음·이전 버튼으로도 조작할 수 있습니다(기기에 따라 다름).<br>
+        <b>주의</b> — 휴대폰 화면이 잠기면 브라우저 음성이 멈추는 기기가 많습니다. 화면 꺼짐 방지를 켜 두고, 밝기를 낮춘 뒤 <b>터치 잠금</b>을 걸고 주머니에 넣으세요.</p>`;
+    $("#wkBack",v).onclick=()=>{ wkPause(); wk=null; render(); window.scrollTo(0,0); };
+    $("#wkPlay",v).onclick=()=>wk.playing?wkPause():wkResume();
+    $("#wkPrev",v).onclick=()=>wkSkip(-1);
+    $("#wkNext",v).onclick=()=>wkSkip(1);
+    $("#wkKnow",v).onclick=()=>wkMark(true);
+    $("#wkDunno",v).onclick=()=>wkMark(false);
+    $("#wkTouch",v).onclick=wkTouchLock;
+    $("#wkHide",v).onclick=()=>{ wk.hideKo=!wk.hideKo; $("#wkHide",v).textContent=wk.hideKo?"뜻 보이기":"뜻 숨기기"; wkPaint(); };
+    $("#wkEnd",v).onclick=()=>wkStop();
+    wkPaint(); return;
+  }
+  const decks=DECKS.filter(d=>lvOK(d.lv));
+  const n=wkPool(c).length, per=wkSecs(c), fit=c.minutes?Math.round(c.minutes*60/per):null;
+  const plV=wkVoices("pl"), koV=wkVoices("ko");
+  const opt=(k,t,cur)=>`<button class="xstep ${cur===k?"on":""}" data-wk="${k}">${t}</button>`;
+  const chk=(k,t)=>`<label class="pgate" style="margin:4px 14px 4px 0"><input type="checkbox" data-wkc="${k}" ${c[k]?"checked":""}> ${t}</label>`;
+  v.innerHTML=`<div class="inline" style="margin:22px 0 12px"><button class="icon-btn" id="wkBack">← 단어장</button><b style="font-size:15px">🎧 걷기 모드 — 듣기만으로 단어 훑기</b></div>
+    ${wk&&wk.summary?`<div class="card pad" style="margin-bottom:12px;border-color:color-mix(in srgb,var(--good) 40%,transparent)"><b>지난 걷기</b> — ${wk.summary.min}분 동안 ${wk.summary.done}단어를 들었습니다.</div>`:""}
+    <div class="card pad">
+      <div class="eyebrow">들을 단어</div>
+      <div class="xsteps" style="margin:8px 0 6px" data-grp="scope">
+        ${opt("level",`${lvLabel()} 전체`,c.scope)}${opt("notknown","'알아요' 아닌 것",c.scope)}${opt("review","복습 세트 (헷갈려요)",c.scope)}${opt("new","아직 안 본 단어",c.scope)}${opt("decks","묶음 고르기",c.scope)}</div>
+      ${c.scope==="decks"?`<div style="max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:8px;margin-top:6px">
+        ${decks.map(d=>`<label class="pgate" style="display:flex;margin:3px 0"><input type="checkbox" data-wkd="${d.id}" ${c.decks.includes(d.id)?"checked":""}> ${esc(d.ko)} <span style="color:var(--ink-3)">· ${d.lv} · ${d.w.length}</span></label>`).join("")}</div>`:""}
+      <div class="xsteps" style="margin:10px 0 0" data-grp="order">${opt("shuffle","무작위 순서",c.order)}${opt("seq","묶음 순서대로",c.order)}</div>
+    </div>
+    <div class="card pad" style="margin-top:12px">
+      <div class="eyebrow">한 단어를 읽는 순서</div>
+      <div style="display:flex;flex-wrap:wrap;margin-top:8px">
+        ${chk("pl2","폴란드어 두 번")}${chk("ko","한국어 뜻")}${chk("plAgain","뜻 뒤에 폴란드어 한 번 더")}${chk("ex","예문 (폴란드어 → 한국어)")}${chk("shadow","따라 말할 쉼 3초")}</div>
+      <div class="inline" style="margin-top:10px;gap:14px;flex-wrap:wrap">
+        <span style="font-size:13px;color:var(--ink-3)">폴란드어 속도</span>
+        <span class="xsteps" style="margin:0" data-grp="rate">${[[0.7,"느리게"],[0.85,"보통"],[1,"빠르게"]].map(([r,t])=>opt(String(r),t,String(c.rate))).join("")}</span>
+        <span style="font-size:13px;color:var(--ink-3)">간격</span>
+        <span class="xsteps" style="margin:0" data-grp="gap">${opt("short","짧게",c.gap)}${opt("mid","보통",c.gap)}${opt("long","길게",c.gap)}</span></div>
+    </div>
+    <div class="card pad" style="margin-top:12px">
+      <div class="eyebrow">시간</div>
+      <div class="xsteps" style="margin:8px 0 6px" data-grp="minutes">${[30,60,90,120,0].map(m=>opt(String(m),m?m+"분":"끝없이",String(c.minutes))).join("")}</div>
+      <div style="font-size:13.5px;color:var(--ink-2)">고른 범위 <b>${n}단어</b> · 한 단어에 약 ${Math.round(per)}초 ·
+        ${fit!=null?`${c.minutes}분이면 약 <b>${fit}단어</b>${fit>n&&n?` — 범위를 ${(fit/n).toFixed(1)}바퀴 돕니다`:""}`:"끝날 때까지 계속 반복합니다"}</div>
+    </div>
+    <div class="card pad" style="margin-top:12px">
+      <div class="eyebrow">목소리</div>
+      ${!window.speechSynthesis?`<p class="lede" style="margin:8px 0 0;color:var(--bad)">이 브라우저는 음성 재생을 지원하지 않습니다.</p>`:`
+      <div class="inline" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+        <span style="font-size:13px;min-width:60px">폴란드어</span>
+        <select class="search" id="wkPlV" style="width:auto;padding:7px 10px">${plV.length?plV.map(x=>`<option ${x.name===(wkPickVoice("pl",c.plVoice)||{}).name?"selected":""}>${esc(x.name)}</option>`).join(""):"<option value=''>폴란드어 음성 없음</option>"}</select>
+        <button class="btn ghost sm" id="wkTryPl">▶ 들어 보기</button></div>
+      <div class="inline" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+        <span style="font-size:13px;min-width:60px">한국어</span>
+        <select class="search" id="wkKoV" style="width:auto;padding:7px 10px">${koV.length?koV.map(x=>`<option ${x.name===(wkPickVoice("ko",c.koVoice)||{}).name?"selected":""}>${esc(x.name)}</option>`).join(""):"<option value=''>한국어 음성 없음</option>"}</select>
+        <button class="btn ghost sm" id="wkTryKo">▶ 들어 보기</button></div>
+      ${!plV.length||!koV.length?`<p class="lede" style="margin:8px 0 0;font-size:13px;color:var(--amber)">휴대폰 설정에서 ${!plV.length?"폴란드어":""}${!plV.length&&!koV.length?"·":""}${!koV.length?"한국어":""} 음성을 내려받으면 더 자연스럽습니다. (iPhone: 설정 → 손쉬운 사용 → 읽기 및 말하기 → 음성)</p>`:""}`}
+    </div>
+    <div class="rowbtns" style="margin-top:14px"><button class="btn red big" id="wkGo">▶ 걷기 시작</button></div>
+    <p class="lede" style="margin-top:10px;font-size:13px">시작하면 화면 꺼짐 방지가 켜집니다. 주머니에 넣기 전에 <b>터치 잠금</b>을 거세요. 브라우저 음성은 화면이 잠기면 멈추는 기기가 많습니다.</p>`;
+  const reg=()=>{ save(); render(); };
+  $("#wkBack",v).onclick=()=>{ wk=null; render(); window.scrollTo(0,0); };
+  v.querySelectorAll("[data-grp]").forEach(g=>g.querySelectorAll("[data-wk]").forEach(b=>b.onclick=()=>{
+    const k=g.dataset.grp, val=b.dataset.wk; c[k]=(k==="rate"||k==="minutes")?Number(val):val; reg(); }));
+  v.querySelectorAll("[data-wkc]").forEach(b=>b.onchange=()=>{ c[b.dataset.wkc]=b.checked; reg(); });
+  v.querySelectorAll("[data-wkd]").forEach(b=>b.onchange=()=>{ const id=b.dataset.wkd;
+    c.decks=b.checked?c.decks.concat([id]):c.decks.filter(x=>x!==id); reg(); });
+  const pv=$("#wkPlV",v), kv=$("#wkKoV",v);
+  if(pv)pv.onchange=()=>{ c.plVoice=pv.value; save(); };
+  if(kv)kv.onchange=()=>{ c.koVoice=kv.value; save(); };
+  if($("#wkTryPl",v))$("#wkTryPl",v).onclick=()=>{ speechSynthesis.cancel(); wkSay("Dzień dobry! Jak się masz?","pl-PL",c.plVoice,c.rate); };
+  if($("#wkTryKo",v))$("#wkTryKo",v).onclick=()=>{ speechSynthesis.cancel(); wkSay("안녕하세요, 잘 지내세요?","ko-KR",c.koVoice,1); };
+  $("#wkGo",v).onclick=wkStart;
+}
+if(window.speechSynthesis)speechSynthesis.addEventListener&&speechSynthesis.addEventListener("voiceschanged",()=>{ if(wk&&!wk.started&&route==="vocab")render(); });
+
+function walkCard(){
+  return `<div class="card pad" style="margin:0 0 14px;display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+    <div style="font-size:30px">🎧</div>
+    <div style="flex:1;min-width:220px"><b style="font-size:15.5px">걷기 모드 — 듣기만으로 단어 훑기</b>
+      <div style="font-size:13.5px;color:var(--ink-2);margin-top:2px">폴란드어 → 한국어 뜻 → 폴란드어 → 예문을 계속 읽어 줍니다. 30분~2시간, 화면 꺼짐 방지·터치 잠금·이어폰 버튼.</div></div>
+    <button class="btn red" data-walk="1">시작하기 →</button></div>`;
+}
+document.addEventListener("click",e=>{ const b=e.target.closest("[data-walk]"); if(!b)return; e.stopPropagation();
+  wk={started:false}; vState.deck=null; if(typeof fw!=="undefined")fw=null; setTab("vocab"); },true);
 function vocabDeckList(){
   const decks=DECKS.filter(d=>lvOK(d.lv)).slice().sort((x,y)=>LEVELS.indexOf(x.lv)-LEVELS.indexOf(y.lv));
   const shown=wordsAt().length;   /* 중복 표제어는 한 번만 센다 */
@@ -27229,7 +27502,7 @@ function vocabDeckList(){
     <span style="font-size:13px;color:var(--ink-3)">카드 방향</span>
     <span class="xsteps" style="margin:0">${cardDirBtns(false)}</span>
     <span style="font-size:12.5px;color:var(--ink-3)">${S.cardDir==="ko"?"한국어 뜻을 보고 폴란드어를 쓰거나 말해서 맞힙니다.":"폴란드어를 보고 뜻을 맞힙니다."}</span></div>
-  ${fwSection()}
+  ${walkCard()}${fwSection()}
   <input class="search" id="wq" placeholder="${lvLabel()} 단어 ${shown}개 검색 — 폴란드어나 한국어로">
   <div id="qres"></div>
   <div class="grid g3 deckgrid" style="margin-top:16px">
