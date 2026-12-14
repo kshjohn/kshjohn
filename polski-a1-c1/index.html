@@ -26376,8 +26376,9 @@ function say(text){
   speechSynthesis.cancel();
   const u=new SpeechSynthesisUtterance(String(text).replace(/[|]/g,""));
   u.lang="pl-PL"; u.rate=.85;
-  const v=voices.find(x=>x.lang&&x.lang.toLowerCase().indexOf("pl")===0);
-  if(v)u.voice=v;
+  const [nm,p]=String((typeof wkVox==="function"&&wkVox("pl")[0])||"").split("|");   /* 걷기 모드에서 고른 첫 목소리 */
+  const v=voices.find(x=>x.name===nm)||voices.find(x=>x.lang&&x.lang.toLowerCase().indexOf("pl")===0);
+  if(v)u.voice=v; u.pitch=Number(p)||1;
   speechSynthesis.speak(u);
 }
 document.addEventListener("click",e=>{
@@ -27228,10 +27229,13 @@ function fwSection(){
    이어폰 버튼(재생·일시정지·다음·이전)을 위한 Media Session. 브라우저 음성은 화면이 잠기면 멈추는 기기가 많다.
    ======================================================================= */
 const WK_DEF={scope:"level",decks:[],order:"shuffle",pl2:true,ko:true,plAgain:true,ex:true,shadow:false,
-  rate:0.85,gap:"mid",minutes:60,plVoice:"",koVoice:""};
+  rate:0.85,gap:"mid",minutes:60,plVoice:"",koVoice:"",plVox:[],koVox:[]};
 const WK_GAP={short:450,mid:900,long:1600};
 let wk=null;
-const wkCfg=()=>{ S.walk=Object.assign({},WK_DEF,S.walk||{}); return S.walk; };
+/* 같은 객체를 계속 쓴다(새 객체로 바꾸면 앞서 잡아 둔 설정에 쓴 값이 사라진다) */
+const wkCfg=()=>{ if(!S.walk||typeof S.walk!=="object")S.walk={};
+  for(const k in WK_DEF)if(!(k in S.walk))S.walk[k]=Array.isArray(WK_DEF[k])?[]:WK_DEF[k];
+  return S.walk; };
 function wkPool(c){
   let L=wordsAt();
   if(c.scope==="decks")L=c.decks.length?L.filter(w=>c.decks.includes(w.deck)):[];
@@ -27245,11 +27249,37 @@ function wkSecs(c){
   const pl=1.25*0.85/c.rate, g=WK_GAP[c.gap]/1000;
   return (c.pl2?2:1)*pl+(c.ko?1.6:0)+(c.plAgain?pl:0)+(c.ex?(4*0.85/c.rate+(c.ko?2.4:0)):0)+(c.shadow?3:0)+g*((c.pl2?2:1)+(c.ko?1:0)+(c.plAgain?1:0)+(c.ex?2:0)+1);
 }
-const wkVoices=lang=>(window.speechSynthesis?speechSynthesis.getVoices():[]).filter(v=>(v.lang||"").toLowerCase().startsWith(lang));
+/* ---- 목소리: 기기·브라우저에 깔린 음성 × 높낮이(기본·낮게·높게) ----
+   여러 개를 고르면 단어마다 번갈아 읽는다. 고른 값은 "음성 이름|pitch" 문자열 목록. */
+const WK_TONES=[[1,"기본"],[0.8,"낮게"],[1.25,"높게"]];
+const VOX_M=/krzysztof|jacek|\bjan\b|adam|marek|injoon|hyunsu|minsu|gookmin|bongjin|\bmale\b|mężczyzna/i;
+const VOX_F=/zosia|zofia|ewa|paulina|agnieszka|maja|yuna|heami|sunhi|jian|sora|jimin|seohyeon|soonbok|yujin|female|kobieta|^google/i;
+const VOX_NAT=/natural|neural|premium|enhanced|wavenet|향상|고품질/i;
+function voxInfo(v){
+  const n=v.name||"";
+  let short=n.replace(/^Microsoft\s+/i,"").replace(/\s+Online\b/i,"").replace(/\s*\((Natural|Enhanced|Premium)\)/ig,"")
+    .replace(/\s+-\s+.*$/,"").trim()||n;
+  const tags=[];
+  if(VOX_M.test(n))tags.push("남성"); else if(VOX_F.test(n))tags.push("여성");
+  if(VOX_NAT.test(n))tags.push("자연 음성");
+  tags.push(v.localService===false?"인터넷":"기기 내장");
+  return {short,tags};
+}
+const wkVoices=lang=>(window.speechSynthesis?speechSynthesis.getVoices():[])
+  .filter(v=>(v.lang||"").toLowerCase().replace("_","-").startsWith(lang))
+  .map((v,i)=>[v,i]).sort((a,b)=>(VOX_NAT.test(b[0].name)-VOX_NAT.test(a[0].name))||a[1]-b[1]).map(x=>x[0]);
 function wkPickVoice(lang,name){
   const vs=wkVoices(lang);
-  return vs.find(v=>v.name===name)||vs.find(v=>/natural|neural|premium|enhanced|zosia|yuna|google/i.test(v.name))||vs[0]||null;
+  return vs.find(v=>v.name===name)||vs.find(v=>VOX_NAT.test(v.name))||vs.find(v=>/zosia|yuna|google/i.test(v.name))||vs[0]||null;
 }
+/* 이 기기에 실제로 있는 것만 — 진도가 다른 기기와 동기화돼 목소리 목록이 다를 수 있다 */
+function wkVox(lang){
+  const c=wkCfg(), names=new Set(wkVoices(lang).map(v=>v.name));
+  let L=(c[lang+"Vox"]||[]).filter(k=>names.has(String(k).split("|")[0]));
+  if(!L.length){ const v=wkPickVoice(lang,lang==="pl"?c.plVoice:c.koVoice); if(v)L=[v.name+"|1"]; }
+  return L;
+}
+const wkVoxAt=(lang,i)=>{ const L=wkVox(lang); return L.length?L[((i%L.length)+L.length)%L.length]:""; };
 /* 읽을 글: 'dziś / dzisiaj' → 둘 다, 괄호·말줄임표는 빼고 */
 const wkPlText=w=>String(w.p).replace(/…|\.\.\./g," ").replace(/\([^)]*\)/g," ").split(/\s*\/\s*/).join(", ").replace(/\s+/g," ").trim();
 const wkKoText=w=>String(w.k).split(";")[0].replace(/\([^)]*\)/g," ").replace(/[~∼]/g,"").replace(/\s+/g," ").trim();
@@ -27258,12 +27288,14 @@ function wkEx(w){
   if(!L.length)return null;
   L.sort((a,b)=>a.pl.length-b.pl.length); return L[0];
 }
-function wkSay(text,lang,voiceName,rate){
+function wkSay(text,lang,voiceKey,rate){
   return new Promise(res=>{
     if(!window.speechSynthesis||!text){ res(); return; }
     const u=new SpeechSynthesisUtterance(text);
     u.lang=lang; u.rate=rate;
-    const v=wkPickVoice(lang.slice(0,2),voiceName); if(v)u.voice=v;
+    const [nm,p]=String(voiceKey||"").split("|");
+    const v=wkPickVoice(lang.slice(0,2),nm); if(v)u.voice=v;
+    u.pitch=Number(p)||1;
     let done=false; const fin=()=>{ if(done)return; done=true; clearTimeout(t); res(); };
     u.onend=fin; u.onerror=fin;
     const t=setTimeout(fin,2500+text.length*150/rate);   /* 끝 신호가 오지 않는 기기에서도 멈추지 않게 */
@@ -27332,11 +27364,12 @@ async function wkWord(w,my){
   const ex=c.ex?wkEx(w):null;
   wk.ex=ex; wkPaint();
   if(ex){ steps.push(["pl",ex.pl]); if(c.ko)steps.push(["ko",ex.ko]); }
+  const pk=wkVoxAt("pl",wk.done), kk=wkVoxAt("ko",wk.done);   /* 한 단어 안에서는 같은 목소리, 단어마다 번갈아 */
   for(const [k,v] of steps){
     if(!ok())return;
     wk.step=k; wkPaintStep();
     if(k==="pause")await wkSleep(v,my);
-    else{ await wkSay(v,k==="pl"?"pl-PL":"ko-KR",k==="pl"?c.plVoice:c.koVoice,k==="pl"?c.rate:1); await wkSleep(gap,my); }
+    else{ await wkSay(v,k==="pl"?"pl-PL":"ko-KR",k==="pl"?pk:kk,k==="pl"?c.rate:1); await wkSleep(gap,my); }
   }
   await wkSleep(gap,my);
 }
@@ -27455,15 +27488,10 @@ function viewWalk(v){
     <div class="card pad" style="margin-top:12px">
       <div class="eyebrow">목소리</div>
       ${!window.speechSynthesis?`<p class="lede" style="margin:8px 0 0;color:var(--bad)">이 브라우저는 음성 재생을 지원하지 않습니다.</p>`:`
-      <div class="inline" style="margin-top:8px;flex-wrap:wrap;gap:8px">
-        <span style="font-size:13px;min-width:60px">폴란드어</span>
-        <select class="search" id="wkPlV" style="width:auto;padding:7px 10px">${plV.length?plV.map(x=>`<option ${x.name===(wkPickVoice("pl",c.plVoice)||{}).name?"selected":""}>${esc(x.name)}</option>`).join(""):"<option value=''>폴란드어 음성 없음</option>"}</select>
-        <button class="btn ghost sm" id="wkTryPl">▶ 들어 보기</button></div>
-      <div class="inline" style="margin-top:8px;flex-wrap:wrap;gap:8px">
-        <span style="font-size:13px;min-width:60px">한국어</span>
-        <select class="search" id="wkKoV" style="width:auto;padding:7px 10px">${koV.length?koV.map(x=>`<option ${x.name===(wkPickVoice("ko",c.koVoice)||{}).name?"selected":""}>${esc(x.name)}</option>`).join(""):"<option value=''>한국어 음성 없음</option>"}</select>
-        <button class="btn ghost sm" id="wkTryKo">▶ 들어 보기</button></div>
-      ${!plV.length||!koV.length?`<p class="lede" style="margin:8px 0 0;font-size:13px;color:var(--amber)">휴대폰 설정에서 ${!plV.length?"폴란드어":""}${!plV.length&&!koV.length?"·":""}${!koV.length?"한국어":""} 음성을 내려받으면 더 자연스럽습니다. (iPhone: 설정 → 손쉬운 사용 → 읽기 및 말하기 → 음성)</p>`:""}`}
+      <p class="lede" style="margin:6px 0 4px;font-size:13px">음색 칩을 누르면 골라지고 바로 들려줍니다. <b>여러 개를 고르면 단어마다 번갈아</b> 읽어 줍니다(같은 단어 안에서는 같은 목소리).
+        고른 첫 번째 폴란드어 목소리는 앱 곳곳의 🔊 버튼에도 쓰입니다.</p>
+      ${voxPicker("pl",plV)}${voxPicker("ko",koV)}
+      ${voxHelp(plV,koV)}`}
     </div>
     <div class="rowbtns" style="margin-top:14px"><button class="btn red big" id="wkGo">▶ 걷기 시작</button></div>
     <p class="lede" style="margin-top:10px;font-size:13px">시작하면 화면 꺼짐 방지가 켜집니다. 주머니에 넣기 전에 <b>터치 잠금</b>을 거세요. 브라우저 음성은 화면이 잠기면 멈추는 기기가 많습니다.</p>`;
@@ -27474,15 +27502,57 @@ function viewWalk(v){
   v.querySelectorAll("[data-wkc]").forEach(b=>b.onchange=()=>{ c[b.dataset.wkc]=b.checked; reg(); });
   v.querySelectorAll("[data-wkd]").forEach(b=>b.onchange=()=>{ const id=b.dataset.wkd;
     c.decks=b.checked?c.decks.concat([id]):c.decks.filter(x=>x!==id); reg(); });
-  const pv=$("#wkPlV",v), kv=$("#wkKoV",v);
-  if(pv)pv.onchange=()=>{ c.plVoice=pv.value; save(); };
-  if(kv)kv.onchange=()=>{ c.koVoice=kv.value; save(); };
-  if($("#wkTryPl",v))$("#wkTryPl",v).onclick=()=>{ speechSynthesis.cancel(); wkSay("Dzień dobry! Jak się masz?","pl-PL",c.plVoice,c.rate); };
-  if($("#wkTryKo",v))$("#wkTryKo",v).onclick=()=>{ speechSynthesis.cancel(); wkSay("안녕하세요, 잘 지내세요?","ko-KR",c.koVoice,1); };
+  v.querySelectorAll("[data-vk]").forEach(b=>b.onclick=()=>{
+    const lang=b.dataset.vx, k=b.dataset.vk, cur=wkVox(lang), on=cur.includes(k);
+    if(on&&cur.length===1){ voxTry(lang,[k]); return; }      /* 마지막 하나는 끌 수 없다 */
+    c[lang+"Vox"]=on?cur.filter(x=>x!==k):cur.concat([k]);
+    save(); if(!on)voxTry(lang,[k]); render(); });
+  v.querySelectorAll("[data-vtry]").forEach(b=>b.onclick=()=>voxTry(b.dataset.vtry,wkVox(b.dataset.vtry)));
+  v.querySelectorAll("[data-vone]").forEach(b=>b.onclick=()=>{ c[b.dataset.vone+"Vox"]=[wkVox(b.dataset.vone)[0]]; save(); render(); });
   $("#wkGo",v).onclick=wkStart;
 }
 if(window.speechSynthesis)speechSynthesis.addEventListener&&speechSynthesis.addEventListener("voiceschanged",()=>{ if(wk&&!wk.started&&route==="vocab")render(); });
 
+const VOX_SAMPLE={pl:"Dzień dobry! Jak się masz?",ko:"안녕하세요, 잘 지내세요?"};
+async function voxTry(lang,keys){
+  if(!window.speechSynthesis)return; speechSynthesis.cancel();
+  const c=wkCfg();
+  for(const k of keys.slice(0,4))await wkSay(VOX_SAMPLE[lang],lang==="pl"?"pl-PL":"ko-KR",k,lang==="pl"?c.rate:1);
+}
+function voxPicker(lang,vs){
+  const nm=lang==="pl"?"폴란드어":"한국어";
+  if(!vs.length)return `<div style="margin-top:10px"><b style="font-size:13.5px">${nm}</b> <span style="font-size:13px;color:var(--amber)">— 이 기기·브라우저에는 ${nm} 음성이 없습니다. 아래 '목소리 더 늘리기'를 보세요.</span></div>`;
+  const sel=wkVox(lang);
+  return `<div style="margin-top:12px">
+    <div class="inline" style="gap:8px;flex-wrap:wrap"><b style="font-size:13.5px">${nm}</b>
+      <span style="font-size:12.5px;color:var(--ink-3)">${vs.length}개 음성 · ${sel.length}개 고름${sel.length>1?" · 단어마다 번갈아":""}</span>
+      <button class="btn ghost sm" data-vtry="${lang}">▶ ${sel.length>1?"고른 목소리 차례로":"들어 보기"}</button>
+      ${sel.length>1?`<button class="btn ghost sm" data-vone="${lang}">하나만 남기기</button>`:""}</div>
+    <div style="margin-top:6px;border:1px solid var(--line);border-radius:12px;max-height:260px;overflow:auto">
+    ${vs.map(v=>{ const I=voxInfo(v);
+      return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 10px;border-bottom:1px solid var(--line)">
+        <span style="font-weight:600;font-size:13.5px;min-width:110px">${esc(I.short)}</span>
+        <span style="flex:1;min-width:120px;font-size:11.5px;color:var(--ink-3)">${I.tags.join(" · ")}</span>
+        <span class="xsteps" style="margin:0">${WK_TONES.map(([p,t])=>{ const k=v.name+"|"+p, i=sel.indexOf(k);
+          return `<button class="xstep ${i>=0?"on":""}" data-vx="${lang}" data-vk="${esc(k)}" title="${esc(v.name)} · ${t}">${t}${i>=0&&sel.length>1?" "+(i+1):""}</button>`; }).join("")}</span></div>`; }).join("")}
+    </div></div>`;
+}
+function voxHelp(plV,koV){
+  const ua=navigator.userAgent||"";
+  const ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&"ontouchend" in document), and=/Android/.test(ua),
+        edge=/Edg\//.test(ua), win=/Windows/.test(ua), mac=/Macintosh/.test(ua)&&!ios;
+  const tips=[];
+  if(ios)tips.push(["iPhone·iPad","설정 → 손쉬운 사용 → 읽기 및 말하기(말하기 콘텐츠) → 음성 → <b>폴란드어</b>·<b>한국어</b>에서 목소리(Zosia·Krzysztof, Yuna 등)를 고르고 '향상된/고품질' 버전을 내려받은 뒤 Safari 를 새로 고칩니다. 남녀 목소리가 여러 개 생깁니다."]);
+  if(and)tips.push(["Android","설정 → 일반(추가 설정) → 텍스트 음성 변환(TTS) → 기본 엔진을 <b>Google 음성 서비스</b>로 → 톱니바퀴 → 음성 데이터 설치 → 폴란드어·한국어 → 원하는 목소리(남·여 여러 개)를 고릅니다. 크롬은 언어마다 목소리 하나만 보여 주므로, 바꾼 목소리가 이 목록의 'Google' 항목으로 나옵니다. Microsoft Edge 앱에서 열면 자연 음성이 더 많이 나오는 기기도 있습니다."]);
+  if(!ios&&!and&&!edge)tips.push(["PC — Edge 로 열기 (가장 쉬움)","<b>Microsoft Edge</b> 브라우저로 이 앱을 열면 마이크로소프트 '자연 음성'(Online Natural)이 목록에 바로 나옵니다. 폴란드어 Zofia·Agnieszka·Marek(남), 한국어 SunHi·InJoon(남)·Hyunsu(남) 등. 인터넷이 필요합니다."]);
+  if(edge)tips.push(["Edge","이미 Edge 입니다. '자연 음성' 표시가 붙은 목소리가 가장 자연스럽습니다(인터넷 필요). 목록이 비어 보이면 잠시 뒤 새로 고치세요."]);
+  if(win)tips.push(["Windows","설정 → 시간 및 언어 → 음성 → <b>음성 추가</b> → Polski(Paulina)·한국어(Heami 등)를 설치하고 브라우저를 다시 열면 '기기 내장' 음성이 추가됩니다(인터넷 없이도 됨)."]);
+  if(mac)tips.push(["Mac","시스템 설정 → 손쉬운 사용 → 말하기 콘텐츠 → 시스템 음성 → 음성 관리 → 폴란드어·한국어 목소리를 내려받고 브라우저를 다시 엽니다."]);
+  tips.push(["음색","같은 목소리도 <b>낮게·높게</b>를 고르면 다른 사람처럼 들립니다. 목소리가 하나뿐일 때 섞어 쓰면 귀가 덜 지루합니다."]);
+  const few=plV.length<2||koV.length<2;
+  return `<details style="margin-top:12px" ${few?"open":""}><summary style="cursor:pointer;font-size:13.5px;font-weight:600">목소리 더 늘리기 ${few?"— 지금은 고를 목소리가 적습니다":""}</summary>
+    <ul style="margin:8px 0 0;padding-left:18px;font-size:13px;line-height:1.6">${tips.map(([h,t])=>`<li><b>${h}</b> — ${t}</li>`).join("")}</ul></details>`;
+}
 function walkCard(){
   return `<div class="card pad" style="margin:0 0 14px;display:flex;gap:14px;align-items:center;flex-wrap:wrap">
     <div style="font-size:30px">🎧</div>
