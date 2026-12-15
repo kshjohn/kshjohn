@@ -26205,8 +26205,9 @@ DECKS.forEach(d=>d.w.forEach((w,i)=>{ if(!(w[0] in WORD_REG)) WORD_REG[w[0]]={de
 function openWord(p){
   const r=WORD_REG[p]; if(!r)return false;
   const d=DECKS.find(x=>x.id===r.deck); if(!d)return false;
-  vState={deck:d.id,mode:"card",i:r.i,flipped:false,
-    list:d.w.map(w=>({p:w[0],k:w[1],g:w[2],n:w[3],dko:d.ko})),query:""};
+  let L=d.w.map(w=>({p:w[0],k:w[1],g:w[2],n:w[3],dko:d.ko})), i=r.i;
+  if(cardShufOn()){ L=[L[i]].concat(shuffle(L.filter((_,j)=>j!==i))); i=0; }   /* 누른 단어를 맨 앞에, 나머지는 섞어서 */
+  vState={deck:d.id,mode:"card",i,flipped:false,list:L,query:""};
   setTab("vocab");
   return true;
 }
@@ -27568,10 +27569,12 @@ function vocabDeckList(){
   return `${progressBanner()}<h2 class="sec">단어장</h2>
   <p class="lede">테마를 고르면 카드 학습이 시작됩니다. 카드를 눌러 뜻을 확인하고, <b>알아요 / 헷갈려요</b>로 표시하면 진도에 반영됩니다.
     지금은 <b>${lvLabel()}</b> 범위의 ${decks.length}개 테마 · ${shown}개 단어를 보고 있습니다.</p>
-  <div class="inline" style="margin:-8px 0 14px;gap:10px">
+  <div class="inline" style="margin:-8px 0 14px;gap:10px;flex-wrap:wrap">
     <span style="font-size:13px;color:var(--ink-3)">카드 방향</span>
     <span class="xsteps" style="margin:0">${cardDirBtns(false)}</span>
-    <span style="font-size:12.5px;color:var(--ink-3)">${S.cardDir==="ko"?"한국어 뜻을 보고 폴란드어를 쓰거나 말해서 맞힙니다.":"폴란드어를 보고 뜻을 맞힙니다."}</span></div>
+    <span style="font-size:12.5px;color:var(--ink-3)">${S.cardDir==="ko"?"한국어 뜻을 보고 폴란드어를 쓰거나 말해서 맞힙니다.":"폴란드어를 보고 뜻을 맞힙니다."}</span>
+    <span style="font-size:13px;color:var(--ink-3);margin-left:6px">순서</span>
+    <span class="xsteps" style="margin:0">${cardShufBtn()}</span></div>
   ${walkCard()}${fwSection()}
   <input class="search" id="wq" placeholder="${lvLabel()} 단어 ${shown}개 검색 — 폴란드어나 한국어로">
   <div id="qres"></div>
@@ -27872,8 +27875,8 @@ function bindDeckList(v){
 }
 function startDeck(id){
   const d=DECKS.find(x=>x.id===id);
-  vState={deck:id,mode:"card",i:0,flipped:false,
-    list:d.w.map(w=>({p:w[0],k:w[1],g:w[2],n:w[3],dko:d.ko}))};
+  const L=d.w.map(w=>({p:w[0],k:w[1],g:w[2],n:w[3],dko:d.ko}));
+  vState={deck:id,mode:"card",i:0,flipped:false,list:cardShufOn()?shuffle(L):L};
   render();
 }
 /* =======================================================================
@@ -27881,6 +27884,26 @@ function startDeck(id){
    앞면에 한국어 뜻을 보여 주고, 폴란드어를 써서(또는 말해서) 맞히면 카드가 뒤집힌다.
    예문·활용표처럼 정답이 드러나는 것은 뒤집기 전까지 숨긴다. 진도(알아요/헷갈려요)는 방향과 상관없이 같은 단어에 쌓인다.
    ======================================================================= */
+/* 카드 순서: 무작위(기본) / 묶음 순서대로 */
+const cardShufOn=()=>S.cardShuffle!==false;
+function cardShufBtn(){
+  const on=cardShufOn();
+  return `<button class="xstep ${on?"on":""}" data-cshuf="1" title="카드 순서 — 누르면 ${on?"묶음 순서대로":"무작위로"}">${on?"🔀 무작위":"↓ 순서대로"}</button>`;
+}
+/* 순서를 바꿔도 이미 본 카드와 지금 카드는 그대로 두고, 남은 카드만 다시 늘어놓는다 */
+document.addEventListener("click",e=>{
+  const b=e.target.closest("[data-cshuf]"); if(!b)return;
+  e.stopPropagation();
+  S.cardShuffle=!cardShufOn(); save();
+  const L=vState.list;
+  if(vState.deck&&L&&L.length){
+    const cut=Math.min(vState.i+1,L.length), head=L.slice(0,cut), rest=L.slice(cut);
+    const dk=DECKS.find(d=>d.id===vState.deck);
+    const ord=dk?new Map(dk.w.map((w,j)=>[w[0],j])):null;
+    vState.list=head.concat(cardShufOn()?shuffle(rest):(ord?rest.slice().sort((a,b)=>(ord.get(a.p)??1e9)-(ord.get(b.p)??1e9)):rest));
+  }
+  render();
+},true);
 function cardDirBtns(short){
   const d=S.cardDir==="ko"?"ko":"pl";
   return [["pl",short?"폴→한":"폴란드어 → 한국어"],["ko",short?"한→폴":"한국어 → 폴란드어"]]
@@ -28092,7 +28115,7 @@ function vocabStudy(v){
   <div class="inline" style="margin:22px 0 12px">
     <button class="icon-btn" id="back">← 단어장</button>
     <b style="font-size:15px">${title}</b>
-    <span class="xsteps" style="margin:0">${cardDirBtns(true)}</span>
+    <span class="xsteps" style="margin:0">${cardDirBtns(true)}${cardShufBtn()}</span>
     ${FW_DECK[vState.deck]?`<button class="btn red sm" data-fw="${FW_DECK[vState.deck]}">용법 연습 →</button>`:""}
     <span class="vnav">
       <button class="icon-btn" id="vPrev" ${i===0?"disabled":""} title="이전 단어 (←)" aria-label="이전 단어">◀</button>
